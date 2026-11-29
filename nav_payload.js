@@ -26,10 +26,43 @@
   var doc = frame && frame.contentDocument;
   if (!doc) return { ok: false, reason: 'no-chat' };
 
-  function findScroller() { return doc.querySelector('[data-testid="virtuoso-scroller"]'); }
+  /* Pick the scroller of the conversation that is actually on screen.
+     CodeBuddy keeps every open chat tab mounted at the same time: each tab
+     owns its own [data-testid="virtuoso-scroller"], and the inactive ones are
+     hidden with `visibility:hidden` on an ancestor. Taking the first match
+     (v2.0 did) therefore pinned the navigator to whichever tab happened to
+     come first in the DOM - typically a different, much longer conversation. */
+  function isLiveScroller(sc) {
+    if (!sc || !sc.isConnected) return false;
+    var cs;
+    try { cs = getComputedStyle(sc); } catch (e) { return false; }
+    if (cs.display === 'none' || cs.visibility !== 'visible') return false;
+    if (typeof sc.checkVisibility === 'function') {
+      try {
+        if (!sc.checkVisibility({ checkVisibilityCSS: true, visibilityProperty: true, contentVisibilityAuto: true })) return false;
+      } catch (e) { /* older Chromium signature: fall through */ }
+    }
+    var r = sc.getBoundingClientRect();
+    if (r.width < 80 || r.height < 80) return false;
+    return true;
+  }
+
+  function findScroller() {
+    var all = Array.prototype.slice.call(doc.querySelectorAll('[data-testid="virtuoso-scroller"]'));
+    if (!all.length) return null;
+    if (all.length === 1) return all[0];
+    var best = null, bestArea = 0;
+    for (var i = 0; i < all.length; i++) {
+      if (!isLiveScroller(all[i])) continue;
+      var r = all[i].getBoundingClientRect();
+      var area = Math.min(r.height, doc.documentElement.clientHeight || 0) * r.width;
+      if (area > bestArea) { best = all[i]; bestArea = area; }
+    }
+    return best;
+  }
   if (!findScroller()) return { ok: false, reason: 'no-chat' };
 
-  var VERSION = '2.0';
+  var VERSION = '2.1';
   var prev = doc.getElementById(ID);
   if (prev) {
     if (prev.getAttribute('data-v') === VERSION) {
@@ -72,7 +105,9 @@
       guard++;
     }
 
-    var rendered = Array.prototype.map.call(doc.querySelectorAll('[data-index]'), function (e) {
+    // Rows must be read from the chosen conversation only - every mounted tab
+    // has its own [data-index] rows, and the hidden ones would collide.
+    var rendered = Array.prototype.map.call(sc.querySelectorAll('[data-index]'), function (e) {
       return +e.getAttribute('data-index');
     });
 
@@ -210,7 +245,7 @@
     var label = '第 ' + (index + 1) + ' 轮';
     var text = s && s.users[index] ? s.users[index] : '';
     if (!text) {
-      var el = doc.querySelector('[data-index="' + index + '"]');
+      var el = s && s.sc ? s.sc.querySelector('[data-index="' + index + '"]') : null;
       if (el) text = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60);
     }
     tip.textContent = text ? label + ' · ' + text.slice(0, 60) : label;
@@ -256,7 +291,7 @@
       var s = readState();
       if (!s) return;
       var scRect = s.sc.getBoundingClientRect();
-      var el = doc.querySelector('[data-index="' + index + '"]');
+      var el = s.sc.querySelector('[data-index="' + index + '"]');
       if (!el) {
         if (tries++ < 8) setTimeout(align, 90);
         return;
@@ -295,7 +330,7 @@
     var scRect = s.sc.getBoundingClientRect();
     var mid = scRect.top + scRect.height * 0.45;
     var active = -1;
-    var rendered = doc.querySelectorAll('[data-index]');
+    var rendered = s.sc.querySelectorAll('[data-index]');
     for (var i = 0; i < rendered.length; i++) {
       var r = rendered[i].getBoundingClientRect();
       if (r.top <= mid && r.bottom >= mid) {
@@ -325,13 +360,14 @@
   });
   try { mo.observe(doc.body, { childList: true, subtree: true }); } catch (e) { /* ignore */ }
 
-  var scForScroll = findScroller();
-  if (scForScroll) {
-    scForScroll.addEventListener('scroll', function () {
-      if (pending) return;
-      scheduleRender();
-    }, { passive: true });
-  }
+  // Scroll events do not bubble, but a capturing listener on the document sees
+  // them from every descendant - so the active tick keeps following the list
+  // even after the user switches to another conversation tab (whose scroller
+  // was not the one present when this payload was injected).
+  doc.addEventListener('scroll', function () {
+    if (pending) return;
+    scheduleRender();
+  }, { capture: true, passive: true });
 
   // Chromium throttles timers in background webviews, so also refresh when the
   // panel becomes visible again, not only on the interval.
