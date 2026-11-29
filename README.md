@@ -104,6 +104,14 @@ powershell -ExecutionPolicy Bypass -File set_shortcut.ps1
 
 之后正常双击图标启动即可。
 
+**右键「用 CodeBuddy 打开文件夹 / 文件」不看快捷方式**，走的是注册表，那几条命令默认不带端口。要覆盖这条路径，把 `--remote-debugging-port=9333` 补进下面三处（**先打印原值留存再改**；改完只影响下一次启动）：
+
+```
+HKCU\Software\Classes\Directory\shell\CodeBuddyCN\command
+HKCU\Software\Classes\Directory\Background\shell\CodeBuddyCN\command    ← 占位符是 %V，不是 %1
+HKCU\Software\Classes\*\shell\CodeBuddyCN\command
+```
+
 ### 2. 启动注入器
 
 ```cmd
@@ -125,6 +133,24 @@ node list_targets.mjs 9333
 ```
 
 能看到 `page` 和 `iframe` 类型的 target 就说明端口通了。然后打开 CodeBuddy 的聊天面板，右侧应该出现刻度。
+
+### 4. 起了却没端口：分两种情况
+
+**情况一：主进程命令行里根本没有那个参数。** 说明这一次不是从带端口的方式启动的（最常见是右键文件夹打开，见上一节三条注册表）。端口只在主进程**首次启动**那一刻决定，运行中补不开，只能改好启动项再重启——反复"重新启动"没有意义。
+
+**情况二：命令行里有参数，`netstat` 里却没有 LISTENING。** 这是 Chromium 绑定失败后**静默跳过**：不报错、不弹窗、不写日志，外表和"没带参数"完全一样，只有命令行能区分。诱因通常是上一个实例刚被关掉、9333 还没释放（同一分钟内连续重启两三次就会踩到）。
+
+```cmd
+netstat -ano | findstr ":9333" | findstr "LISTENING"
+```
+
+这时用 `restart_clean.cmd`——它在"关闭"和"启动"之间留足时间并在启动后自检：
+
+```cmd
+cmd /c start /min "" restart_clean.cmd
+```
+
+必须用 `start` 脱离当前进程，否则脚本在关掉 IDE 的那一刻会把自己一起带走。跑完看同目录 `restart_result.log`：出现 `OK port 9333 listening` 才算成功，`FAIL` 说明还抢不到端口，等一两分钟再跑一次。
 
 ## 使用
 
@@ -183,6 +209,7 @@ Get-Process node | Where-Object { $_.CommandLine -like '*tocnav.mjs*' } | Stop-P
 | `nav_payload.js` | 注入到页面的核心脚本：读轮数、画刻度、跳转、预加载 |
 | `launch_debug.cmd` | 带端口启动（会先检查是否已有实例） |
 | `restart_debug.cmd` | 关掉所有实例再带端口启动 |
+| `restart_clean.cmd` | 带间隔与自检的重启：关闭 → 等 socket 释放 → 启动 → `netstat` 自检，结果写 `restart_result.log` |
 | `set_shortcut.ps1` | 给快捷方式加/去调试端口参数，原参数自动备份 |
 | `start_hidden.vbs` | 隐藏窗口启动注入器 |
 | `autostart.ps1` | 注册/移除开机自启 |
@@ -211,6 +238,7 @@ Get-Process node | Where-Object { $_.CommandLine -like '*tocnav.mjs*' } | Stop-P
 4. **只对 CodeBuddy 验证过**。理论上任何 Electron 应用都能用类似思路，但 DOM 结构完全不同，`nav_payload.js` 需要重写。
 5. **单实例锁的坑**：只要还有一个 CodeBuddy 进程在，带参数启动的新进程只会把参数转发给旧实例然后退出，端口不会开。必须全部关掉。
 6. **会话标签是同时挂载的**：可见性判定依赖 `visibility` / `getBoundingClientRect()`，如果哪天改成 `display:none` 之外的花样（例如只做 `opacity:0` + `pointer-events:none`），选容器的逻辑要跟着调。判断依据在 `nav_payload.js` 的 `isLiveScroller()`。
+7. **启动方式决定有没有端口**：任何不带 `--remote-debugging-port` 的方式（右键文件夹/文件、文件关联、部分跳转列表项）都不会开端口，且**运行中无法补开**。改好启动项后必须重启一次。
 
 ## 版本记录
 
